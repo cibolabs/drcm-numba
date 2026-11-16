@@ -172,6 +172,9 @@ def parse_args():
     p.add_argument("--window", type=int, default=1501)
     p.add_argument("--chunksize", type=int, default=16384)
     p.add_argument("--minvalpercent", type=float, default=0.10)
+    p.add_argument("--min-obs-percent", type=float, default=0.50)
+    p.add_argument("--sparse-min-valpercent", type=float, default=0.02)
+    p.add_argument("--min-ref-samples", type=int, default=500)
     p.add_argument("--no-ibra", action="store_true", default=True)
     p.add_argument("--ibra", dest="no_ibra", action="store_false")
     p.add_argument("--ibra-raster", default=None, help="Optional separate IBRA raster path or s3:// URI")
@@ -228,6 +231,8 @@ def main():
     print(
         f"WORKER_START shard={shard_idx}/{len(shards)} seasons={len(shard_keys)} "
         f"no_ibra={args.no_ibra} chunksize={args.chunksize} minvalpercent={args.minvalpercent} "
+        f"min_obs_percent={args.min_obs_percent} sparse_min_valpercent={args.sparse_min_valpercent} "
+        f"min_ref_samples={args.min_ref_samples} "
         f"min_output_bytes={min_output_bytes} output=s3://{bucket}/{output_prefix} | {host_info}",
         flush=True,
     )
@@ -290,6 +295,9 @@ def main():
                 window=args.window,
                 chunksize=args.chunksize,
                 minvalpercent=args.minvalpercent,
+                min_obs_percent=args.min_obs_percent,
+                sparse_min_valpercent=args.sparse_min_valpercent,
+                min_ref_samples=args.min_ref_samples,
                 bbox=bbox,
                 geojson=geojson,
                 threads=args.threads,

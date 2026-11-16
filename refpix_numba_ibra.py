@@ -11,6 +11,8 @@ biogeographic region (IBRA 7.0 regions 1..89).
 import numpy as np
 from numba import njit, prange
 
+from refpix_numba import _calcmean, _window_passes_gate
+
 
 @njit(fastmath=False)
 def _bounds(histogram, n, lq, uq):
@@ -35,24 +37,6 @@ def _bounds(histogram, n, lq, uq):
             break
         cumsum -= histogram[i]
     return b0, b1
-
-
-@njit(fastmath=False)
-def _calcmean(drysum, dryhist, lowerb, upperb):
-    """
-    Calculate mean groundcover within quantile bounds matching Fortran calcmean().
-    Array lookups match Fortran dryhist(i+1) and drysum(i+1).
-    """
-    nsum = np.int64(0)
-    bigsum = np.int64(0)
-    for i in range(lowerb, upperb + 1):
-        if 0 <= i + 1 < len(dryhist):
-            nsum += dryhist[i + 1]
-            bigsum += drysum[i + 1]
-    if nsum == 0:
-        return 0
-    else:
-        return bigsum // nsum
 
 
 @njit(fastmath=False)
@@ -207,8 +191,8 @@ def _make_ibra_kernel(col_hist_dtype, sum_dtype=np.int32, tot_dtype=np.int32, nb
     def _tile_single_region_serp(
         cover, ground, ibra, out, target_reg,
         r0, r1, c0, c1, r_start, c_start,
-        window, lowerq, upperq, minpercentv_f32, nrow, ncol,
-        only_write_matching,
+        window, lowerq, upperq, minpercentv_f32, min_obs_f32, sparse_min_val_f32, min_samples_i64,
+        nrow, ncol, only_write_matching,
     ):
         halfwindow = window // 2
         w_c0 = max(0, c0 - halfwindow)
@@ -337,9 +321,18 @@ def _make_ibra_kernel(col_hist_dtype, sum_dtype=np.int32, tot_dtype=np.int32, nb
                 for c in range(c0, c1):
                     px_reg = ibra[r, c]
                     if px_reg == target_reg:
-                        if n_reg_pixels > 0 and v_reg_pixels >= minpercentv_f32 * n_reg_pixels and v_reg_pixels > 0:
+                        if n_reg_pixels > 0 and _window_passes_gate(
+                            n_reg_pixels,
+                            perc_tot,
+                            v_reg_pixels,
+                            minpercentv_f32,
+                            min_obs_f32,
+                            sparse_min_val_f32,
+                        ):
                             b0, b1 = _bounds_fast(percentilehist, perc_tot, 101, lowerq, upperq)
-                            out[out_r, c - c_start] = _calcmean(drysum, dryhist, b0, b1)
+                            out[out_r, c - c_start] = _calcmean(
+                                drysum, dryhist, b0, b1, min_samples_i64
+                            )
                         else:
                             out[out_r, c - c_start] = -1
                     elif not only_write_matching:
@@ -389,9 +382,18 @@ def _make_ibra_kernel(col_hist_dtype, sum_dtype=np.int32, tot_dtype=np.int32, nb
                 for c in range(c1 - 1, c0 - 1, -1):
                     px_reg = ibra[r, c]
                     if px_reg == target_reg:
-                        if n_reg_pixels > 0 and v_reg_pixels >= minpercentv_f32 * n_reg_pixels and v_reg_pixels > 0:
+                        if n_reg_pixels > 0 and _window_passes_gate(
+                            n_reg_pixels,
+                            perc_tot,
+                            v_reg_pixels,
+                            minpercentv_f32,
+                            min_obs_f32,
+                            sparse_min_val_f32,
+                        ):
                             b0, b1 = _bounds_fast(percentilehist, perc_tot, 101, lowerq, upperq)
-                            out[out_r, c - c_start] = _calcmean(drysum, dryhist, b0, b1)
+                            out[out_r, c - c_start] = _calcmean(
+                                drysum, dryhist, b0, b1, min_samples_i64
+                            )
                         else:
                             out[out_r, c - c_start] = -1
                     elif not only_write_matching:
@@ -442,6 +444,7 @@ def _make_ibra_kernel(col_hist_dtype, sum_dtype=np.int32, tot_dtype=np.int32, nb
     def _run(
         cover, ground, ibra, window, lowerquantile, upperquantile, minvalpercent,
         r_start, r_stop, c_start, c_stop, strip_h, col_tile_w,
+        min_obs_percent=0.0, sparse_min_valpercent=0.0, min_ref_samples=0,
     ):
         nrow, ncol = cover.shape
         n_out_r = max(0, r_stop - r_start)
@@ -451,6 +454,9 @@ def _make_ibra_kernel(col_hist_dtype, sum_dtype=np.int32, tot_dtype=np.int32, nb
             return out
 
         minpercentv_f32 = np.float32(minvalpercent)
+        min_obs_f32 = np.float32(min_obs_percent)
+        sparse_min_val_f32 = np.float32(sparse_min_valpercent)
+        min_samples_i64 = np.int64(min_ref_samples)
         halfwindow = window // 2
         bsize = 256
         blk = _build_ibra_nonzero_blocks(ibra, cover, ground, bsize)
@@ -488,7 +494,8 @@ def _make_ibra_kernel(col_hist_dtype, sum_dtype=np.int32, tot_dtype=np.int32, nb
                 _tile_single_region_serp(
                     cover, ground, ibra, out, local_regs[0],
                     r0, r1, c0, c1, r_start, c_start,
-                    window, lowerquantile, upperquantile, minpercentv_f32,
+                    window, lowerquantile, upperquantile,
+                    minpercentv_f32, min_obs_f32, sparse_min_val_f32, min_samples_i64,
                     nrow, ncol, False,
                 )
             else:
@@ -498,7 +505,8 @@ def _make_ibra_kernel(col_hist_dtype, sum_dtype=np.int32, tot_dtype=np.int32, nb
                         cover, ground, ibra, out, local_regs[lr],
                         reg_rmin[lr], reg_rmax[lr] + 1, reg_cmin[lr], reg_cmax[lr] + 1,
                         r_start, c_start,
-                        window, lowerquantile, upperquantile, minpercentv_f32,
+                        window, lowerquantile, upperquantile,
+                        minpercentv_f32, min_obs_f32, sparse_min_val_f32, min_samples_i64,
                         nrow, ncol, True,
                     )
         return out
@@ -525,6 +533,9 @@ def refpixelfilter_ibra(
     c_stop=-1,
     strip_h=16384,
     col_tile_w=512,
+    min_obs_percent=0.0,
+    sparse_min_valpercent=0.0,
+    min_ref_samples=0,
 ):
     """
     Parallel IBRA-constrained reference pixel filter (Serpentine 2D tiled algorithm).
@@ -562,6 +573,12 @@ def refpixelfilter_ibra(
         Vertical tile height inside each parallel strip (default 16384).
     col_tile_w : int
         Horizontal tile width inside each parallel strip (default 512).
+    min_obs_percent : float
+        Minimum seasonal observability fraction (v_reg / perc_tot) enabling sparse-ref recovery (default 0.0 = disabled).
+    sparse_min_valpercent : float
+        Minimum static reference density (perc_tot / n_reg) eligible for sparse-ref recovery (default 0.0).
+    min_ref_samples : int
+        Minimum number of cloud-free observations required inside [lowerquantile, upperquantile] (default 0).
 
     Returns
     -------
@@ -583,6 +600,10 @@ def refpixelfilter_ibra(
     if c_start > c_stop:
         c_start = c_stop
 
+    eff_min_obs = max(0.0, float(min_obs_percent))
+    eff_sparse_min = max(0.0, float(sparse_min_valpercent))
+    eff_min_samples = max(0, int(min_ref_samples))
+
     if window <= 4611:
         kernel = _IBRA_KERNEL_U16
     elif window <= 65535:
@@ -594,4 +615,5 @@ def refpixelfilter_ibra(
         window, lowerquantile, upperquantile, minvalpercent,
         r_start, r_stop, c_start, c_stop,
         strip_h, col_tile_w,
+        eff_min_obs, eff_sparse_min, eff_min_samples,
     )

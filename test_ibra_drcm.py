@@ -67,6 +67,21 @@ S3_REF_TIF = "/vsis3/cibo-dat-oregon/DRCM/lztmre_aus_m198912202012_dixa2_change_
 S3_GC_TIF = "/vsis3/cibo-dat-oregon/GC/lztmre_aus_m202606202608_dp8a2_vinterim.tif"
 
 
+def _oracle_window_passes(
+    n_dom, n_pop, n_valid, minvalpercent, min_obs_percent, sparse_min_valpercent
+):
+    if n_valid <= 0:
+        return False
+    if n_valid >= float(np.float32(minvalpercent)) * n_dom:
+        return True
+    min_obs_f = float(np.float32(min_obs_percent))
+    sparse_f = float(np.float32(sparse_min_valpercent))
+    if min_obs_f > 0.0 and n_pop > 0:
+        if n_valid >= min_obs_f * n_pop and n_pop >= sparse_f * n_dom:
+            return True
+    return False
+
+
 def _oracle_refpixel(
     cover,
     ground,
@@ -77,6 +92,9 @@ def _oracle_refpixel(
     minvalpercent=0.15,
     r_slice=None,
     c_slice=None,
+    min_obs_percent=0.0,
+    sparse_min_valpercent=0.0,
+    min_ref_samples=0,
 ):
     """
     Independent histogram-free brute-force oracle built directly from 2D numpy slices
@@ -87,6 +105,7 @@ def _oracle_refpixel(
     r0_out, r1_out = (0, nrow) if r_slice is None else r_slice
     c0_out, c1_out = (0, ncol) if c_slice is None else c_slice
     out = np.empty((r1_out - r0_out, c1_out - c0_out), dtype=np.int8)
+    eff_min_samples = max(0, int(min_ref_samples))
 
     for oi, r in enumerate(range(r0_out, r1_out)):
         wt = max(0, r - hw)
@@ -111,11 +130,13 @@ def _oracle_refpixel(
                     continue
                 vc = sub_cov[mask_reg]
                 vg = sub_gnd[mask_reg]
+                pop_cov = vc[(vc > 0) & (vc <= 101)]
                 n_valid = int(np.sum((vc > 0) & (vc <= 101) & (vg > 0) & (vg <= 101)))
-                if n_valid == 0 or n_valid < float(np.float32(minvalpercent)) * n_reg:
+                if not _oracle_window_passes(
+                    n_reg, len(pop_cov), n_valid, minvalpercent, min_obs_percent, sparse_min_valpercent
+                ):
                     out[oi, oj] = -1
                     continue
-                pop_cov = vc[(vc > 0) & (vc <= 101)]
             else:
                 right_f = (c + 1) + hw
                 if (c + 1) < hw:
@@ -126,15 +147,17 @@ def _oracle_refpixel(
                     npix = (bot_f - top_f) * window
                 vc = sub_cov.ravel()
                 vg = sub_gnd.ravel()
+                pop_cov = vc[(vc > 0) & (vc <= 101)]
                 n_valid = int(np.sum((vc > 0) & (vc <= 101) & (vg > 0) & (vg <= 101)))
-                if n_valid < float(np.float32(minvalpercent)) * npix:
+                if not _oracle_window_passes(
+                    npix, len(pop_cov), n_valid, minvalpercent, min_obs_percent, sparse_min_valpercent
+                ):
                     out[oi, oj] = -1
                     continue
-                pop_cov = vc[(vc > 0) & (vc <= 101)]
 
             n_pop = len(pop_cov)
             if n_pop == 0:
-                out[oi, oj] = 0
+                out[oi, oj] = -1
                 continue
             s_vals = np.sort(pop_cov.astype(np.int64))
             lv = int(lowerquantile * n_pop)
@@ -151,7 +174,10 @@ def _oracle_refpixel(
                     break
             in_band = (vc >= b0 + 1) & (vc <= b1 + 1) & (vg > 0) & (vg <= 101)
             nsum = int(np.sum(in_band))
-            out[oi, oj] = 0 if nsum == 0 else int(np.sum(vg[in_band].astype(np.int64))) // nsum
+            if nsum == 0 or nsum < eff_min_samples:
+                out[oi, oj] = -1
+            else:
+                out[oi, oj] = int(np.sum(vg[in_band].astype(np.int64))) // nsum
     return out
 
 
@@ -290,11 +316,14 @@ def test_3_quantile_bounds_and_mean():
     drysum[53] = 99900
     assert refpix_numba_ibra._calcmean(drysum, dryhist, 50, 51) == 60
     assert refpix_numba._calcmean(drysum, dryhist, 50, 51) == 60
+    assert refpix_numba_ibra._calcmean(drysum, dryhist, 50, 51, 10) == 60
+    assert refpix_numba_ibra._calcmean(drysum, dryhist, 50, 51, 11) == -1
+    assert refpix_numba._calcmean(drysum, dryhist, 50, 51, 11) == -1
 
     dryhist.fill(0)
     drysum.fill(0)
-    assert refpix_numba_ibra._calcmean(drysum, dryhist, 10, 20) == 0
-    assert refpix_numba._calcmean(drysum, dryhist, 10, 20) == 0
+    assert refpix_numba_ibra._calcmean(drysum, dryhist, 10, 20) == -1
+    assert refpix_numba._calcmean(drysum, dryhist, 10, 20) == -1
     assert refpix_numba_ibra._bounds(np.zeros(103, dtype=np.int32), 101, 0.90, 0.95) == (0, 0)
     assert refpix_numba._bounds_fast(np.zeros(104, dtype=np.int32), 0, 101, 0.90, 0.95) == (0, 0)
     print(">>> PASS: Quantile bounds, multi-bin mean, and edge cases verified!")
@@ -431,7 +460,7 @@ def test_6_ocean_and_valid_fraction():
         sp_cov_unskipped, sp_gnd_unskipped, window=31, minvalpercent=0.15
     )
     assert np.all(sp_fast[:250, :250] == -1)
-    assert np.all(sp_fast[:, -1] == 0)
+    assert np.all(sp_fast[:, -1] == -1)
     assert np.array_equal(sp_fast[32:, :], sp_unskipped[32:, :])
     assert np.array_equal(sp_fast[:, 32:], sp_unskipped[:, 32:])
     assert np.all(sp_fast[300:360, 300:360] == 64)
@@ -811,6 +840,9 @@ def test_11_batch_worker_and_submission():
             "s3://cibo-dat-oregon/DRCM/_batch_scripts/v4", explicit_shard_index=6
         )
         assert "--shard-index 6" in cmd_single[2]
+        assert "--min-obs-percent 0.5" in cmd_single[2]
+        assert "--sparse-min-valpercent 0.02" in cmd_single[2]
+        assert "--min-ref-samples 500" in cmd_single[2]
         assert "--shard-index" not in submit_batch_jobs.build_worker_command("s3://cibo-dat-oregon/DRCM/_batch_scripts/v4")[2]
 
         env_map = {e["name"]: e["value"] for e in submit_batch_jobs.build_batch_environment()}
@@ -920,6 +952,9 @@ def test_11_batch_worker_and_submission():
                 "--window", "11",
                 "--chunksize", "128",
                 "--minvalpercent", "0.10",
+                "--min-obs-percent", "0.0",
+                "--sparse-min-valpercent", "0.0",
+                "--min-ref-samples", "0",
                 "--no-ibra",
                 "--no-overviews",
                 "--work-dir", os.path.join(tmpdir, "work"),
@@ -1023,6 +1058,9 @@ def test_11_batch_worker_and_submission():
                 "--shard-index", "0",
                 "--window", "11",
                 "--chunksize", "128",
+                "--min-obs-percent", "0.0",
+                "--sparse-min-valpercent", "0.0",
+                "--min-ref-samples", "0",
                 "--no-ibra",
                 "--no-overviews",
                 "--work-dir", os.path.join(tmpdir, "work_aoi"),
@@ -1327,9 +1365,178 @@ def test_13_stage1_offgrid_and_dixa2_pipelines():
     print(">>> PASS: H1 dixa2/255 chunks, H2 off-grid/CRS validation & H3 Stage-1 NumPy2/OBJECTID verified!")
 
 
-def test_14_remote_vsis3_and_chip_authenticity():
-    print("\n--- Test 14: Remote /vsis3/ Streaming & test_data/ Chip Authenticity Parity ---")
+def test_14_sparse_ref_and_tail_safety():
+    print("\n--- Test 14: Sparse-Ref Cloud-Free Recovery, Sample Floor & Empty-Tail NoData ---")
+    # 1. Sparse cloud-free window (~3.92% static density < 10%) vs cloudy fragments & sample floor
+    win = 101
+    h, w = 121, 121
+    cy, cx = 60, 60
+    cov = np.zeros((h, w), dtype=np.int8)
+    gnd = np.zeros((h, w), dtype=np.int8)
+    ib = np.full((h, w), 9, dtype=np.uint8)
+
+    # Place 400 static ref pixels inside [10:111, 10:111] (3.92% of 10,201):
+    # 300 at cover=40 (ground=45), 100 at cover=80 (ground=70 -> inside [P90, P95]).
+    cov[15:30, 15:35] = 40   # 15 * 20 = 300
+    gnd[15:30, 15:35] = 45
+    cov[40:50, 40:50] = 80   # 10 * 10 = 100
+    gnd[40:50, 40:50] = 70
+
+    # Legacy min_obs_percent=0.0 rejects 3.92% (< 0.10)
+    assert refpix_numba_ibra.refpixelfilter_ibra(
+        cov, gnd, ib, window=win, minvalpercent=0.10, min_obs_percent=0.0, min_ref_samples=0
+    )[cy, cx] == -1
+    assert refpix_numba.refpixelfilternodata(
+        cov, gnd, window=win, minvalpercent=0.10, min_obs_percent=0.0, min_ref_samples=0
+    )[cy, cx] == -1
+
+    # Sparse cloud-free recovery (100% obs >= 0.50, 3.92% >= 0.02, nsum=100 >= 50) recovers 70
+    for res in (
+        refpix_numba_ibra.refpixelfilter_ibra(
+            cov, gnd, ib, window=win, minvalpercent=0.10,
+            min_obs_percent=0.50, sparse_min_valpercent=0.02, min_ref_samples=50,
+        ),
+        refpix_numba.refpixelfilternodata(
+            cov, gnd, window=win, minvalpercent=0.10,
+            min_obs_percent=0.50, sparse_min_valpercent=0.02, min_ref_samples=50,
+        ),
+    ):
+        assert res[cy, cx] == 70, f"Expected recovered ref=70, got {res[cy, cx]}"
+
+    # Below sparse_min_valpercent (3.92% < 0.05) stays NoData (-1)
+    assert refpix_numba_ibra.refpixelfilter_ibra(
+        cov, gnd, ib, window=win, minvalpercent=0.10,
+        min_obs_percent=0.50, sparse_min_valpercent=0.05, min_ref_samples=50,
+    )[cy, cx] == -1
+    assert refpix_numba.refpixelfilternodata(
+        cov, gnd, window=win, minvalpercent=0.10,
+        min_obs_percent=0.50, sparse_min_valpercent=0.05, min_ref_samples=50,
+    )[cy, cx] == -1
+
+    # Tail floor exact boundary: nsum=100 passes at 100 and fails (-1) at 101
+    assert refpix_numba_ibra.refpixelfilter_ibra(
+        cov, gnd, ib, window=win, minvalpercent=0.10,
+        min_obs_percent=0.50, sparse_min_valpercent=0.02, min_ref_samples=100,
+    )[cy, cx] == 70
+    assert refpix_numba_ibra.refpixelfilter_ibra(
+        cov, gnd, ib, window=win, minvalpercent=0.10,
+        min_obs_percent=0.50, sparse_min_valpercent=0.02, min_ref_samples=101,
+    )[cy, cx] == -1
+    assert refpix_numba.refpixelfilternodata(
+        cov, gnd, window=win, minvalpercent=0.10,
+        min_obs_percent=0.50, sparse_min_valpercent=0.02, min_ref_samples=101,
+    )[cy, cx] == -1
+
+    # Cloudy sparse fragment: 25% seasonally clear (< 0.50) rejected even with min_ref_samples=1
+    gnd_cloudy = np.zeros_like(gnd)
+    gnd_cloudy[15:30, 15:20] = 45   # 75 valid out of 300
+    gnd_cloudy[40:45, 40:45] = 70   # 25 valid out of 100 -> 100/400 = 25% obs
+    assert refpix_numba_ibra.refpixelfilter_ibra(
+        cov, gnd_cloudy, ib, window=win, minvalpercent=0.10,
+        min_obs_percent=0.50, sparse_min_valpercent=0.02, min_ref_samples=1,
+    )[cy, cx] == -1
+    assert refpix_numba.refpixelfilternodata(
+        cov, gnd_cloudy, window=win, minvalpercent=0.10,
+        min_obs_percent=0.50, sparse_min_valpercent=0.02, min_ref_samples=1,
+    )[cy, cx] == -1
+
+    # 2. Empty [P90, P95] tail (nsum == 0) must return -1 and encode uint8(0) NoData (never uint8(100))
+    cov_et = np.zeros((35, 35), dtype=np.int8)
+    gnd_et = np.full((35, 35), 60, dtype=np.int8)
+    ib_et = np.full((35, 35), 9, dtype=np.uint8)
+    cov_et[5:25, 5:25] = 40   # 400 px
+    cov_et[25:30, 5:25] = 85  # 100 px -> [P90, P95] falls in 85
+    gnd_et[25:30, 5:25] = 0   # Cloud over [P90, P95] -> nsum == 0, while 400 >= 0.15 * 961 passes
+    et_ib = refpix_numba_ibra.refpixelfilter_ibra(cov_et, gnd_et, ib_et, window=31, minvalpercent=0.15)
+    et_gl = refpix_numba.refpixelfilternodata(cov_et, gnd_et, window=31, minvalpercent=0.15)
+    assert et_ib[17, 17] == -1 and et_gl[17, 17] == -1, "Empty [P90, P95] tail must return -1"
+
     with tempfile.TemporaryDirectory(prefix="drcm_test14_") as tmpdir:
+        gt = (0.0, 30.0, 0.0, 0.0, 0.0, -30.0)
+        bare_et = np.where(gnd_et == 0, 255, 101 - gnd_et).astype(np.uint8)
+        in_et = os.path.join(tmpdir, "lztmre_aus_m202603202605_dp8a2.tif")
+        ref_et = os.path.join(tmpdir, "ref_et.tif")
+        out_et_ib = os.path.join(tmpdir, "out_et_ib.tif")
+        out_et_gl = os.path.join(tmpdir, "out_et_gl.tif")
+        _write_test_geotiff(in_et, [bare_et], gt, "", nodata=255, predictor=1, block_size=32)
+        _write_test_geotiff(ref_et, [cov_et.view(np.uint8), ib_et], gt, "", nodata=0, predictor=1, block_size=32)
+
+        orig_argv = sys.argv
+        try:
+            sys.argv = [
+                "seasonalDRCMIbra.py", in_et, "--percentile-file", ref_et,
+                "-o", out_et_ib, "--window", "31", "--minvalpercent", "0.15",
+                "--min-obs-percent", "0.50", "--sparse-min-valpercent", "0.02",
+                "--min-ref-samples", "0", "--no-overviews",
+            ]
+            seasonalDRCMIbra.main()
+            sys.argv = [
+                "seasonalDRCMIbra.py", in_et, "--percentile-file", ref_et,
+                "-o", out_et_gl, "--window", "31", "--minvalpercent", "0.15",
+                "--min-obs-percent", "0.50", "--sparse-min-valpercent", "0.02",
+                "--min-ref-samples", "0", "--no-ibra", "--no-overviews",
+            ]
+            seasonalDRCMIbra.main()
+        finally:
+            sys.argv = orig_argv
+
+        for p_out in (out_et_ib, out_et_gl):
+            ds = gdal.Open(p_out)
+            b1 = ds.GetRasterBand(1).ReadAsArray()
+            b2 = ds.GetRasterBand(2).ReadAsArray()
+            ds = None
+            assert b1[17, 17] == 0 and b2[17, 17] == 0, (
+                f"Expected NoData uint8(0) on empty tail pixel, got b1={b1[17, 17]}, b2={b2[17, 17]}"
+            )
+
+    # 3. Randomized fuzz parity across both kernels against independent brute-force oracle
+    rng = np.random.default_rng(20261115)
+    param_combos = [
+        (0.10, 0.50, 0.02, 4),
+        (0.25, 0.40, 0.05, 8),
+        (0.15, 0.80, 0.01, 1),
+        (0.00, 0.00, 0.00, 3),
+    ]
+    for idx, (mv, mo, smv, mrs) in enumerate(param_combos):
+        fh, fw = 43 + idx * 3, 51 + idx * 2
+        fcov = rng.integers(0, 108, size=(fh, fw), dtype=np.int16).astype(np.int8)
+        fgnd = rng.integers(0, 108, size=(fh, fw), dtype=np.int16).astype(np.int8)
+        fcov[rng.random((fh, fw)) < 0.65] = 0
+        fgnd[rng.random((fh, fw)) < 0.35] = 0
+        fib = rng.choice([0, 9, 17, 89, 210], size=(fh, fw)).astype(np.uint8)
+        rs, rp, cs, cp = 4, fh - 3, 5, fw - 4
+        win_f = 15 + (idx % 2) * 4
+
+        g_no = refpix_numba.refpixelfilternodata(
+            fcov, fgnd, window=win_f, minvalpercent=mv,
+            r_start=rs, r_stop=rp, c_start=cs, c_stop=cp,
+            min_obs_percent=mo, sparse_min_valpercent=smv, min_ref_samples=mrs,
+        )
+        e_no = _oracle_refpixel(
+            fcov, fgnd, None, window=win_f, minvalpercent=mv,
+            r_slice=(rs, rp), c_slice=(cs, cp),
+            min_obs_percent=mo, sparse_min_valpercent=smv, min_ref_samples=mrs,
+        )
+        assert np.array_equal(g_no, e_no), f"Sparse fuzz No-IBRA mismatch combo {idx}"
+
+        g_ib = refpix_numba_ibra.refpixelfilter_ibra(
+            fcov, fgnd, fib, window=win_f, minvalpercent=mv,
+            r_start=rs, r_stop=rp, c_start=cs, c_stop=cp,
+            min_obs_percent=mo, sparse_min_valpercent=smv, min_ref_samples=mrs,
+        )
+        e_ib = _oracle_refpixel(
+            fcov, fgnd, fib, window=win_f, minvalpercent=mv,
+            r_slice=(rs, rp), c_slice=(cs, cp),
+            min_obs_percent=mo, sparse_min_valpercent=smv, min_ref_samples=mrs,
+        )
+        assert np.array_equal(g_ib, e_ib), f"Sparse fuzz IBRA mismatch combo {idx}"
+
+    print(">>> PASS: Sparse-ref cloud-free recovery, sample floor, empty-tail NoData & fuzz parity verified!")
+
+
+def test_15_remote_vsis3_and_chip_authenticity():
+    print("\n--- Test 15: Remote /vsis3/ Streaming & test_data/ Chip Authenticity Parity ---")
+    with tempfile.TemporaryDirectory(prefix="drcm_test15_") as tmpdir:
         out_ibra = os.path.join(tmpdir, "s3_ibra.tif")
         out_no_ibra = os.path.join(tmpdir, "s3_no_ibra.tif")
         run_seasonal_drcm_ibra(
@@ -1376,7 +1583,7 @@ def main():
     parser.add_argument(
         "--offline",
         action="store_true",
-        help="Skip remote /vsis3/ streaming test (Test 14); still runs all local + test_data/ real satellite tests (Tests 1-13).",
+        help="Skip remote /vsis3/ streaming test (Test 15); still runs all local + test_data/ real satellite tests (Tests 1-14).",
     )
     args = parser.parse_args()
 
@@ -1394,17 +1601,18 @@ def main():
     test_11_batch_worker_and_submission()
     test_12_serpentine_kernels_and_edge_cases()
     test_13_stage1_offgrid_and_dixa2_pipelines()
+    test_14_sparse_ref_and_tail_safety()
 
     if args.offline:
-        print("\n--- Test 14: SKIPPED (--offline specified) ---")
+        print("\n--- Test 15: SKIPPED (--offline specified) ---")
     else:
-        test_14_remote_vsis3_and_chip_authenticity()
+        test_15_remote_vsis3_and_chip_authenticity()
 
     t_total = time.perf_counter() - t0
     ran_label = (
-        "13 OFFLINE TESTS (incl. test_data/ real satellite chips)"
+        "14 OFFLINE TESTS (incl. test_data/ real satellite chips)"
         if args.offline
-        else "ALL 14 CHEAT-PROOF TESTS (incl. test_data/ + /vsis3/ parity)"
+        else "ALL 15 CHEAT-PROOF TESTS (incl. test_data/ + /vsis3/ parity)"
     )
     print("\n========================================================")
     print(f"{ran_label} PASSED in {t_total:.2f}s!")

@@ -151,7 +151,7 @@ Cibo Labs upgraded the pipeline across five optimization generations while maint
 
 1. **2D Tiled Column Histograms & `uint16` Quantization (`v3`–`v4`, `refpix_numba.py`)**:
    - Decomposes the sliding window into `col_tile_w=512` 2D tiles with column-major pre-aggregated histograms (`col_perc`, `col_dryhist`, `col_drysum`), slashing inner-loop memory traffic.
-   - Automatically selects `uint16` histogram accumulators (`_KERNEL_U16` / `_IBRA_KERNEL_U16`) whenever `window <= 65535` (halving L2 cache footprint relative to `int32`), with automatic `int32` fallback (`_KERNEL_I32` / `_IBRA_KERNEL_I32`) for extreme windows (`window > 65535`).
+   - Automatically selects `uint16` histogram columns with `int32` sums (`_KERNEL_U16` / `_IBRA_KERNEL_U16`) for `window <= 4611`, `uint16` columns with `int64` sums (`_KERNEL_U16_I64` / `_IBRA_KERNEL_U16_I64`) for `4611 < window <= 65535`, and `int32` columns with `int64` sums (`_KERNEL_I32` / `_IBRA_KERNEL_I32`) for extreme windows (`window > 65535`).
    - Pads histogram width to `104` bins for SIMD/cache-line alignment and uses branchless `_bounds_fast` with tracked non-zero totals (`perc_tot`).
 2. **The Serpentine Kernel & Adaptive `strip_h=16384` Tiling (`v5`, `refpix_numba.py` & `refpix_numba_ibra.py`)**:
    - **Why standard row-by-row tiling stalled**: In earlier 2D tiled kernels (`v4`), every row inside a tile swept left-to-right (`c0 → c1 - 1`). Stepping down from `(r, c1 - 1)` back to `(r + 1, c0)` jumped `~512` pixels back to the left edge, forcing the kernel to **zero out the active 104-bin histograms and re-sum all `window` (`1,501`) vertical column histograms from scratch on every single row**.
@@ -177,6 +177,12 @@ Cibo Labs upgraded the pipeline across five optimization generations while maint
 5. **Chunk Overlap Reuse, Prefetching, Numba Encoding, & Container Safeguards**:
    - Operational `--chunksize 16384` reuses the overlapping `2 × halfwindow` border rows from chunk `k` inside chunk `k+1` and overlaps background prefetch (`ThreadPoolExecutor(max_workers=1)`) with Numba compute.
    - Uses a Numba LUT (`convert_to_groundcover(..., inplace=True)`), parallel 2D encoder (`_encode_outputs_2d`), Linux cgroup v1/v2 quota detection (`_get_effective_cpus()`), halo-padded `--bbox`/`--geojson` alignment, and direct S3 `-o` / `--save` streaming.
+6. **Sparse-Reference Cloud-Free Recovery, Sample Floor & Empty-Tail NoData Safety (`_window_passes_gate`, `_calcmean`)**:
+   - **Dual-Path Window Qualification**: Heavily forested, cleared, or steep IBRA regions often contain `< 10%`–`15%` static candidate reference pixels inside a focal window even under completely cloud-free skies, causing legacy `minvalpercent` gating to mask out valid regions as NoData. `_window_passes_gate` passes a window if **either**:
+     1. Standard density holds: `n_obs >= minvalpercent * n_dom` (relative to full window `npixels` in `--no-ibra` or matching IBRA domain `n_reg_pixels` in `--ibra`), **or**
+     2. Sparse cloud-free recovery holds (`--min-obs-percent 0.50`, `--sparse-min-valpercent 0.02`): at least `50%` of the static reference sites in the window are seasonally cloud-free (`n_obs >= min_obs_percent * perc_tot`) **and** static reference density meets the floor (`perc_tot >= sparse_min_valpercent * n_dom`), while cloudy partial fragments remain rejected.
+   - **Upper-Tail Sample Floor (`--min-ref-samples 500` CLI default)**: Inside `[P90, P95]`, `_calcmean` requires `nsum >= min_ref_samples` valid paired observations before returning a mean (or `-1` if unmet; small-window CLI callers can pass `--min-ref-samples 0`). Python API calls to `run_seasonal_drcm_ibra()` default all three parameters to `0` (`0.0`, `0.0`, `0`) for full backwards compatibility.
+   - **Empty-Tail NoData Guard**: When `[P90, P95]` has `nsum == 0` (e.g., cloud cover selectively obscuring the upper-tail reference pixels) or zero paired observations, `_calcmean`, `_window_passes_gate`, and `_fill_empty_tile` return `-1` (`uint8(0)` NoData in GeoTIFF output) rather than `0` (which previously encoded as spurious `uint8(100)` = `0%` reference cover).
 
 ---
 
@@ -249,16 +255,16 @@ The repository includes ~`495 KiB` of real Australian Albers (`EPSG:3577`) Lands
 - `test_data/lztmre_aus_m202606202608_dp8a2_vinterim.tif` (`440 × 440`, `338 KiB`) — seasonal bare cover chip nested at offset `(col=40, row=40)` inside the reference grid
 - `test_data/aoi_nsw_ibra_boundary.geojson` (`793 B`) — `EPSG:4326` polygon spanning the IBRA 17 / 58 boundary for offline halo-padded AOI verification
 
-The test suite provides **14 cheat-proof verification tests** supporting both full online `/vsis3/` testing (`python test_ibra_drcm.py`) and credential-free local/CI runs (`python test_ibra_drcm.py --offline`):
+The test suite provides **15 cheat-proof verification tests** supporting both full online `/vsis3/` testing (`python test_ibra_drcm.py`) and credential-free local/CI runs (`python test_ibra_drcm.py --offline`):
 
 | Test | Scope | Verified Properties |
 | :--- | :--- | :--- |
 | **Test 1** | Utility & URI Helpers | `format_time`, `derive_output_name` (`dp8a2`/`dixa2`), `_parse_s3_uri`, `_parse_vsis3_uri`, `_to_gdal_path` |
 | **Test 2** | Groundcover Encoding Conversion | `convert_to_groundcover` (`dp8a2`, `dixa2`, filename stage inference, range fallback), `inplace=True`, legacy fallback, empty arrays |
-| **Test 3** | Kernel Micro-Functions | `_bounds`, `_bounds_fast` (Numba), and multi-bin `_calcmean` `int64` floor rounding + empty histograms |
+| **Test 3** | Kernel Micro-Functions | `_bounds`, `_bounds_fast` (Numba), and multi-bin `_calcmean` `int64` floor rounding, `min_samples` cutoff & empty-bin `-1` sentinel |
 | **Test 4** | Independent Brute-Force Oracle & Tiled Kernels | Histogram-free sorted-array oracle (`_oracle_refpixel`) across asymmetric `(47 × 61)` grids, `190 × 215` parity, sub-window slicing, custom tile sizes, and `_KERNEL_U16` vs `_KERNEL_I32` |
 | **Test 5** | Row & Column Boundary Isolation | Zero cross-IBRA contamination across both vertical and horizontal bioregion boundaries |
-| **Test 6** | Ocean Masking, Empty-Block Skip & `minvalpercent` | `_build_valid_blocks` empty-block skip parity against unskipped kernel + oracle, ocean `0 → -1`, validity fraction thresholds |
+| **Test 6** | Ocean Masking, Empty-Block Skip & `minvalpercent` | `_build_valid_blocks` empty-block skip parity against unskipped kernel + oracle, ocean/empty-tile `-1`, validity fraction thresholds |
 | **Test 7** | Portable Real Satellite Multi-IBRA *(offline + online)* | `test_data/` `440 × 440` chip offset `(40, 40)` inside `520 × 520` ref, `FastLocal` on all bands, `4` overviews, IBRA 17 vs 58 divergence, and `0`-mismatch parity vs `_oracle_refpixel` |
 | **Test 8** | Portable Real Satellite `--no-ibra` & `--geojson` *(offline + online)* | `test_data/` `--no-ibra` vs `_oracle_refpixel` + `EPSG:4326` `aoi_nsw_ibra_boundary.geojson` subsetting (`282 × 282`), `0` mismatches in `--no-ibra` and `--ibra` modes |
 | **Test 9** | `FastLocal` Multi-Band, Concurrent `read_all_windows` & Fallbacks | `INTERLEAVE=BAND` 2-band `FastLocal` activation, `coord_pool` + `band_pools` `read_all_windows` parity (with & without IBRA), and clean fallback to `GDAL` on `PREDICTOR=2` and `INTERLEAVE=PIXEL` inputs |
@@ -266,11 +272,12 @@ The test suite provides **14 cheat-proof verification tests** supporting both fu
 | **Test 11** | Batch Submission, `--save` S3 Upload & Worker Content | `load_env_file`, round-robin shard contents, Graviton SVE/`GDAL` env, `--save` upload + local delete, AOI `1 KiB` `--min-output-bytes` auto-default, `--smoke-test` `test_data/` staging, and pixel-level verification of the GeoTIFF uploaded by `run_aus_batch_worker.py` |
 | **Test 12** | Serpentine Kernels (`strip_h=16384`), `1..255` IBRA & Edge Cases *(offline + online)* | Serpentine IBRA (`reg=90..255`, `k=1` vs `k>=2` bboxes, `c_start`/`c_stop` halo slicing, `window=4621` `int64` accumulators, `_IBRA_KERNEL_I32`), `--no-ibra` (`strip_h=16384` vs `24`, ocean trimming), `cover=105`/`ground=120 > 101` bounds guards, `window=1`, `nrow=1`, `ncol<halfwindow`, `minvalpercent=0.0`, and empty slices vs `_oracle_refpixel` |
 | **Test 13** | Stage 1 NumPy-2 Guard, `dixa2`/`255` & Off-Grid Alignment | Unambiguous `dixa2` (`100..200`) vs `dp8a2` stage handling even with `255` chunks, off-grid input/ref/separate `--ibra-raster` zero-padding & CRS/pixel-size rejection, and `maskChangeSteepIbra` Stage-1 underflow guard, land-hole Band 2 persistence, and `OBJECTID > 255` `ValueError` |
-| **Test 14** | Remote `/vsis3/` & `test_data/` Authenticity *(online)* | Streams `FastS3` `/vsis3/cibo-dat-oregon/` COGs (`--ibra` and `--no-ibra`), proves `test_data/` chips match live S3 pixels 100% bit-for-bit, and verifies `0` output mismatches |
+| **Test 14** | Sparse-Ref Cloud-Free Recovery, Sample Floor & Empty-Tail NoData | Dual-path recovery (`--min-obs-percent 0.50`, `--sparse-min-valpercent 0.02`, `--min-ref-samples`), cloudy fragment rejection, empty `[P90, P95]` `nsum == 0 -> -1` (`uint8(0)` NoData, never `100`), CLI flag wiring, and randomized fuzz parity vs `_oracle_refpixel` |
+| **Test 15** | Remote `/vsis3/` & `test_data/` Authenticity *(online)* | Streams `FastS3` `/vsis3/cibo-dat-oregon/` COGs (`--ibra` and `--no-ibra`), proves `test_data/` chips match live S3 pixels 100% bit-for-bit, and verifies `0` output mismatches |
 
 Latest verified results in the `rios` environment:
-- `python test_ibra_drcm.py --offline` (with AWS credential env vars unset): **13/13 offline tests passed**.
-- `python test_ibra_drcm.py` (with AWS credentials in `us-west-2`): **All 14/14 tests passed** (see PR/CI run output).
+- `python test_ibra_drcm.py --offline` (with AWS credential env vars unset): **14/14 offline tests passed**.
+- `python test_ibra_drcm.py` (with AWS credentials in `us-west-2`): **All 15/15 tests passed**.
 
 ---
 
@@ -280,13 +287,13 @@ Latest verified results in the `rios` environment:
 
 | Script | Role |
 | :--- | :--- |
-| `seasonalDRCMIbra.py` | Main pipeline driver: `FastS3`/`FastLocal` tiled readers + concurrent `read_all_windows`, `--bare-encoding` (`auto`/`dp8a2`/`dixa2`), aligned-grid & off-grid zero-padded readers, overlap reuse + prefetch, `--no-ibra` & `--ibra`, `--bbox`/`--geojson`, `-o s3://...` & `--save`, overviews, cgroup CPUs, `max_rss` telemetry |
-| `refpix_numba.py` | Serpentine 2D tiled `uint16`/`int64`/`int32` (`strip_h=16384`) single-histogram Numba kernel with `256 × 256` empty-block ocean trimming, `0 < value <= 101` validation, and native `r_start/r_stop/c_start/c_stop` slicing (`--no-ibra` engine) |
-| `refpix_numba_ibra.py` | Serpentine 2D tiled `uint16`/`int64`/`int32` (`strip_h=16384`) multi-IBRA Numba kernel supporting all `1..255` regions, `k=1`/`k>=2` tight-bbox passes, `256 × 256` 2-bit block skipping, `0 < value <= 101` validation, and native `c_start`/`c_stop` slicing (`--ibra` engine) |
-| `run_aus_batch_worker.py` | AWS Batch array shard worker: local NVMe reference caching, `--skip-existing` S3 check (auto `1 KiB` AOI `--min-output-bytes` default), overlapped S3 uploads, explicit `--shard-index`/`--ibra-raster`/`--bbox`/`--geojson`/`--threads` |
-| `submit_batch_jobs.py` | AWS Batch orchestrator: S3 season discovery & `YYYYMM` filtering, round-robin sharding, S3 script + `test_data/` staging, Graviton SVE + GDAL env injection, `--smoke-test`, `--retry-shard`, `--wait`, `--watch-job-id`, `--dry-run` |
+| `seasonalDRCMIbra.py` | Main pipeline driver: `FastS3`/`FastLocal` tiled readers + concurrent `read_all_windows`, `--bare-encoding` (`auto`/`dp8a2`/`dixa2`), aligned-grid & off-grid zero-padded readers, sparse-ref CLI gates (`--min-obs-percent`/`--sparse-min-valpercent`/`--min-ref-samples`), overlap reuse + prefetch, `--no-ibra` & `--ibra`, `--bbox`/`--geojson`, `-o s3://...` & `--save`, overviews, cgroup CPUs, `max_rss` telemetry |
+| `refpix_numba.py` | Serpentine 2D tiled `uint16`/`int64`/`int32` (`strip_h=16384`) single-histogram Numba kernel with `256 × 256` empty-block ocean trimming, dual-path sparse-ref gate, `-1` empty-tail NoData guard, `0 < value <= 101` validation, and native `r_start/r_stop/c_start/c_stop` slicing (`--no-ibra` engine) |
+| `refpix_numba_ibra.py` | Serpentine 2D tiled `uint16`/`int64`/`int32` (`strip_h=16384`) multi-IBRA Numba kernel supporting all `1..255` regions, `k=1`/`k>=2` tight-bbox passes, `256 × 256` 2-bit block skipping, dual-path sparse-ref gate, `-1` empty-tail NoData guard, `0 < value <= 101` validation, and native `c_start`/`c_stop` slicing (`--ibra` engine) |
+| `run_aus_batch_worker.py` | AWS Batch array shard worker: local NVMe reference caching, `--skip-existing` S3 check (auto `1 KiB` AOI `--min-output-bytes` default), sparse-ref gate propagation, overlapped S3 uploads, explicit `--shard-index`/`--ibra-raster`/`--bbox`/`--geojson`/`--threads` |
+| `submit_batch_jobs.py` | AWS Batch orchestrator: S3 season discovery & `YYYYMM` filtering, round-robin sharding, S3 script + `test_data/` staging, Graviton SVE + GDAL env injection, sparse-ref worker args, `--smoke-test`, `--retry-shard`, `--wait`, `--watch-job-id`, `--dry-run` |
 | `maskChangeSteepIbra.py` | RIOS Stage 1 preprocessor generating 2-band NCAS/slope masked reference stats + IBRA raster (`--bare-encoding`, `--ibra-attr` validated in `1..255`) |
-| `test_ibra_drcm.py` | 14-test cheat-proof verification suite (`--offline` using `test_data/` + full `/vsis3/` mode) |
+| `test_ibra_drcm.py` | 15-test cheat-proof verification suite (`--offline` using `test_data/` + full `/vsis3/` mode) |
 
 ### Common Operational Commands
 
@@ -334,6 +341,9 @@ conda run -n rios python seasonalDRCMIbra.py \
     --window 1501 \
     --chunksize 16384 \
     --minvalpercent 0.10 \
+    --min-obs-percent 0.50 \
+    --sparse-min-valpercent 0.02 \
+    --min-ref-samples 500 \
     --no-ibra \
     -o s3://cibo-dat-oregon/DRCM/aus/
 
@@ -367,9 +377,9 @@ conda run -n rios python maskChangeSteepIbra.py \
 #### 5. Run the Verification Suite (`test_ibra_drcm.py`)
 
 ```bash
-# Offline / CI mode (runs Tests 1-13 including portable test_data/ real satellite chips; zero AWS creds needed)
+# Offline / CI mode (runs Tests 1-14 including portable test_data/ real satellite chips; zero AWS creds needed)
 conda run -n rios python test_ibra_drcm.py --offline
 
-# Full 14-test suite including live /vsis3/cibo-dat-oregon streaming & chip authenticity parity
+# Full 15-test suite including live /vsis3/cibo-dat-oregon streaming & chip authenticity parity
 conda run -n rios python test_ibra_drcm.py
 ```

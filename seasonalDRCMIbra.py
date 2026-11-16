@@ -103,6 +103,24 @@ def parse_args():
         help="Minimum fraction of valid pixels within comparison window in matching IBRA (default: 0.15)"
     )
     parser.add_argument(
+        "--min-obs-percent",
+        type=float,
+        default=0.50,
+        help="Minimum seasonal cloud-free fraction of static reference pixels (v_obs / perc_tot) for sparse-reference recovery (0 disables, default: 0.50)"
+    )
+    parser.add_argument(
+        "--sparse-min-valpercent",
+        type=float,
+        default=0.02,
+        help="Minimum static reference pixel density (perc_tot / N_window) eligible for sparse-reference recovery (default: 0.02)"
+    )
+    parser.add_argument(
+        "--min-ref-samples",
+        type=int,
+        default=500,
+        help="Minimum number of valid seasonal observations required inside [lowerquantile, upperquantile] (default: 500)"
+    )
+    parser.add_argument(
         "--test-chip",
         nargs=4,
         type=int,
@@ -1074,6 +1092,9 @@ def run_seasonal_drcm_ibra(
     no_ibra=False,
     save=False,
     bare_encoding="auto",
+    min_obs_percent=0.0,
+    sparse_min_valpercent=0.0,
+    min_ref_samples=0,
 ):
     eff_cpus = threads if threads is not None else _get_effective_cpus()
     if threads is not None or os.environ.get("NUMBA_NUM_THREADS") is None:
@@ -1096,7 +1117,12 @@ def run_seasonal_drcm_ibra(
     _configure_vsis3_defaults()
 
     mode_str = "Single Global Histogram (IBRA disabled)" if no_ibra else "IBRA-Constrained Regional Histograms"
-    print(f"Processing Mode: {mode_str} | effective_cpus={eff_cpus}", flush=True)
+    print(
+        f"Processing Mode: {mode_str} | effective_cpus={eff_cpus} | "
+        f"gates(minval={minvalpercent}, min_obs={min_obs_percent}, "
+        f"sparse_min_val={sparse_min_valpercent}, min_ref_samples={min_ref_samples})",
+        flush=True,
+    )
 
     in_gdal_path = _to_gdal_path(input_groundcover)
     ref_gdal_path = _to_gdal_path(percentile_file)
@@ -1429,6 +1455,9 @@ def run_seasonal_drcm_ibra(
                     r_stop=y_slice_stop,
                     c_start=x_slice_start,
                     c_stop=x_slice_stop,
+                    min_obs_percent=min_obs_percent,
+                    sparse_min_valpercent=sparse_min_valpercent,
+                    min_ref_samples=min_ref_samples,
                 )
             else:
                 chunk_ref = refpixelfilternodata(
@@ -1442,6 +1471,9 @@ def run_seasonal_drcm_ibra(
                     r_stop=y_slice_stop,
                     c_start=x_slice_start,
                     c_stop=x_slice_stop,
+                    min_obs_percent=min_obs_percent,
+                    sparse_min_valpercent=sparse_min_valpercent,
+                    min_ref_samples=min_ref_samples,
                 )
 
             if chunk + 1 >= nchunks:
@@ -1546,6 +1578,12 @@ def run_seasonal_drcm_ibra(
 
 def main():
     args = parse_args()
+    if args.min_ref_samples > args.window * args.window:
+        print(
+            f"WARNING: --min-ref-samples={args.min_ref_samples} exceeds window pixel count "
+            f"({args.window * args.window}); pass --min-ref-samples 0 for small windows.",
+            flush=True,
+        )
     run_seasonal_drcm_ibra(
         input_groundcover=args.input_groundcover,
         percentile_file=args.percentile_file,
@@ -1565,6 +1603,9 @@ def main():
         no_ibra=args.no_ibra,
         save=args.save,
         bare_encoding=args.bare_encoding,
+        min_obs_percent=args.min_obs_percent,
+        sparse_min_valpercent=args.sparse_min_valpercent,
+        min_ref_samples=args.min_ref_samples,
     )
 
 

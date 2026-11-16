@@ -169,6 +169,9 @@ def build_worker_command(
     window=1501,
     chunksize=16384,
     minvalpercent=0.10,
+    min_obs_percent=0.50,
+    sparse_min_valpercent=0.02,
+    min_ref_samples=500,
     no_ibra=True,
     no_overviews=False,
     min_output_bytes=100_000_000,
@@ -182,6 +185,9 @@ def build_worker_command(
         "--window", str(int(window)),
         "--chunksize", str(int(chunksize)),
         "--minvalpercent", str(float(minvalpercent)),
+        "--min-obs-percent", str(float(min_obs_percent)),
+        "--sparse-min-valpercent", str(float(sparse_min_valpercent)),
+        "--min-ref-samples", str(int(min_ref_samples)),
         "--min-output-bytes", str(int(min_output_bytes)),
         "--no-ibra" if no_ibra else "--ibra",
     ]
@@ -579,6 +585,24 @@ def parse_args():
     p.add_argument("--window", type=int, default=1501, help="Comparison window in pixels (default: 1501)")
     p.add_argument("--chunksize", type=int, default=16384, help="Rows per processing chunk (default: 16384)")
     p.add_argument("--minvalpercent", type=float, default=0.10, help="Minimum valid pixel fraction (default: 0.10)")
+    p.add_argument(
+        "--min-obs-percent",
+        type=float,
+        default=0.50,
+        help="Minimum seasonal cloud-free fraction of static reference sites for sparse-ref recovery (default: 0.50)",
+    )
+    p.add_argument(
+        "--sparse-min-valpercent",
+        type=float,
+        default=0.02,
+        help="Minimum static reference density eligible for sparse-ref recovery (default: 0.02)",
+    )
+    p.add_argument(
+        "--min-ref-samples",
+        type=int,
+        default=500,
+        help="Minimum valid seasonal samples required inside [lowerquantile, upperquantile] (default: 500)",
+    )
     p.add_argument("--no-ibra", action="store_true", default=True, help="Use unconstrained global histogram (default)")
     p.add_argument("--ibra", dest="no_ibra", action="store_false", help="Enable IBRA regional constraints")
     p.add_argument("--no-overviews", action="store_true", default=False, help="Skip internal GDAL overview pyramids")
@@ -682,6 +706,9 @@ def main():
             window=args.window,
             chunksize=args.chunksize,
             minvalpercent=args.minvalpercent,
+            min_obs_percent=args.min_obs_percent,
+            sparse_min_valpercent=args.sparse_min_valpercent,
+            min_ref_samples=args.min_ref_samples,
             no_ibra=args.no_ibra,
             no_overviews=args.no_overviews,
             min_output_bytes=eff_retry_min_bytes,
@@ -783,6 +810,9 @@ def main():
         window=args.window,
         chunksize=args.chunksize,
         minvalpercent=args.minvalpercent,
+        min_obs_percent=args.min_obs_percent,
+        sparse_min_valpercent=args.sparse_min_valpercent,
+        min_ref_samples=args.min_ref_samples,
         no_ibra=args.no_ibra,
         no_overviews=args.no_overviews,
         min_output_bytes=eff_min_output_bytes,

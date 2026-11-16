@@ -32,17 +32,36 @@ def _bounds_fast(histogram, total_cnt, n, lq, uq):
 
 
 @njit(fastmath=False)
-def _calcmean(drysum, dryhist, lowerb, upperb):
-    """Calculate integer mean groundcover within quantile bounds."""
+def _calcmean(drysum, dryhist, lowerb, upperb, min_samples=0):
+    """Calculate integer mean groundcover within quantile bounds, or -1 if insufficient samples."""
     nsum = np.int64(0)
     bigsum = np.int64(0)
     for i in range(lowerb, upperb + 1):
         if 0 <= i + 1 < len(dryhist):
             nsum += dryhist[i + 1]
             bigsum += drysum[i + 1]
-    if nsum == 0:
-        return 0
+    if nsum == 0 or nsum < min_samples:
+        return -1
     return bigsum // nsum
+
+
+@njit(inline="always", fastmath=False)
+def _window_passes_gate(
+    n_dom, perc_tot, n_obs, minval_f32, min_obs_f32, sparse_min_val_f32
+):
+    """
+    Return True when a focal window meets either the standard valid-pixel fraction
+    (n_obs >= minval_f32 * n_dom) or the cloud-free sparse-reference recovery gate
+    (n_obs >= min_obs_f32 * perc_tot and perc_tot >= sparse_min_val_f32 * n_dom).
+    """
+    if n_obs <= 0:
+        return False
+    if n_obs >= minval_f32 * n_dom:
+        return True
+    if min_obs_f32 > np.float32(0.0) and perc_tot > 0:
+        if n_obs >= min_obs_f32 * perc_tot and perc_tot >= sparse_min_val_f32 * n_dom:
+            return True
+    return False
 
 
 @njit(parallel=True, fastmath=False)
@@ -122,18 +141,12 @@ def _tile_valid_row_range(blk, r0, r1, c0, c1, halfwindow, nrow, ncol, bsize):
 
 
 @njit(fastmath=False)
-def _fill_empty_tile(out, r0, r1, c0, c1, r_start, c_start, halfwindow, nrow, ncol):
-    """Fill an all-empty tile preserving boundary edge zero-npixel behavior."""
+def _fill_empty_tile(out, r0, r1, c0, c1, r_start, c_start):
+    """Fill an all-empty tile with NoData (-1)."""
     for r in range(r0, r1):
-        topindex_f = max(1, (r + 1) - halfwindow)
-        bottomindex_f = min(nrow, (r + 1) + halfwindow)
-        row_empty_deg = bottomindex_f <= topindex_f
         orow = r - r_start
         for c in range(c0, c1):
-            if row_empty_deg or c == ncol - 1:
-                out[orow, c - c_start] = 0
-            else:
-                out[orow, c - c_start] = -1
+            out[orow, c - c_start] = -1
 
 
 def _make_kernel(col_hist_dtype, sum_dtype=np.int32, tot_dtype=np.int32):
@@ -156,6 +169,9 @@ def _make_kernel(col_hist_dtype, sum_dtype=np.int32, tot_dtype=np.int32):
         lowerq,
         upperq,
         minpercentv_f32,
+        min_obs_f32,
+        sparse_min_val_f32,
+        min_samples_i64,
         nrow,
         ncol,
     ):
@@ -284,9 +300,18 @@ def _make_kernel(col_hist_dtype, sum_dtype=np.int32, tot_dtype=np.int32):
                     else:
                         npixels = row_span * window
 
-                    if validpixels >= minpercentv_f32 * npixels:
+                    if _window_passes_gate(
+                        npixels,
+                        perc_tot,
+                        validpixels,
+                        minpercentv_f32,
+                        min_obs_f32,
+                        sparse_min_val_f32,
+                    ):
                         b0, b1 = _bounds_fast(percentilehist, perc_tot, 101, lowerq, upperq)
-                        out[out_r, c - c_start] = _calcmean(drysum, dryhist, b0, b1)
+                        out[out_r, c - c_start] = _calcmean(
+                            drysum, dryhist, b0, b1, min_samples_i64
+                        )
                     else:
                         out[out_r, c - c_start] = -1
 
@@ -335,9 +360,18 @@ def _make_kernel(col_hist_dtype, sum_dtype=np.int32, tot_dtype=np.int32):
                     else:
                         npixels = row_span * window
 
-                    if validpixels >= minpercentv_f32 * npixels:
+                    if _window_passes_gate(
+                        npixels,
+                        perc_tot,
+                        validpixels,
+                        minpercentv_f32,
+                        min_obs_f32,
+                        sparse_min_val_f32,
+                    ):
                         b0, b1 = _bounds_fast(percentilehist, perc_tot, 101, lowerq, upperq)
-                        out[out_r, c - c_start] = _calcmean(drysum, dryhist, b0, b1)
+                        out[out_r, c - c_start] = _calcmean(
+                            drysum, dryhist, b0, b1, min_samples_i64
+                        )
                     else:
                         out[out_r, c - c_start] = -1
 
@@ -390,6 +424,9 @@ def _make_kernel(col_hist_dtype, sum_dtype=np.int32, tot_dtype=np.int32):
         c_stop,
         strip_h,
         col_tile_w,
+        min_obs_percent=0.0,
+        sparse_min_valpercent=0.0,
+        min_ref_samples=0,
     ):
         nrow, ncol = cover.shape
         n_out_r = max(0, r_stop - r_start)
@@ -399,9 +436,12 @@ def _make_kernel(col_hist_dtype, sum_dtype=np.int32, tot_dtype=np.int32):
             return out
 
         minpercentv_f32 = np.float32(minvalpercent)
+        min_obs_f32 = np.float32(min_obs_percent)
+        sparse_min_val_f32 = np.float32(sparse_min_valpercent)
+        min_samples_i64 = np.int64(min_ref_samples)
         halfwindow = window // 2
         bsize = 256
-        use_blk = minpercentv_f32 > np.float32(0.0) and halfwindow >= 1 and nrow > 1
+        use_blk = halfwindow >= 1 and nrow > 1
         if use_blk:
             blk = _build_valid_blocks(cover, ground, bsize)
         else:
@@ -425,12 +465,12 @@ def _make_kernel(col_hist_dtype, sum_dtype=np.int32, tot_dtype=np.int32):
             if use_blk:
                 act_r0, act_r1 = _tile_valid_row_range(blk, r0, r1, c0, c1, halfwindow, nrow, ncol, bsize)
                 if act_r0 >= act_r1:
-                    _fill_empty_tile(out, r0, r1, c0, c1, r_start, c_start, halfwindow, nrow, ncol)
+                    _fill_empty_tile(out, r0, r1, c0, c1, r_start, c_start)
                     continue
                 if act_r0 > r0:
-                    _fill_empty_tile(out, r0, act_r0, c0, c1, r_start, c_start, halfwindow, nrow, ncol)
+                    _fill_empty_tile(out, r0, act_r0, c0, c1, r_start, c_start)
                 if act_r1 < r1:
-                    _fill_empty_tile(out, act_r1, r1, c0, c1, r_start, c_start, halfwindow, nrow, ncol)
+                    _fill_empty_tile(out, act_r1, r1, c0, c1, r_start, c_start)
             else:
                 act_r0, act_r1 = r0, r1
             _process_tile(
@@ -447,6 +487,9 @@ def _make_kernel(col_hist_dtype, sum_dtype=np.int32, tot_dtype=np.int32):
                 lowerquantile,
                 upperquantile,
                 minpercentv_f32,
+                min_obs_f32,
+                sparse_min_val_f32,
+                min_samples_i64,
                 nrow,
                 ncol,
             )
@@ -473,6 +516,9 @@ def refpixelfilternodata(
     c_stop=-1,
     strip_h=16384,
     col_tile_w=512,
+    min_obs_percent=0.0,
+    sparse_min_valpercent=0.0,
+    min_ref_samples=0,
 ):
     """
     Numba-accelerated focal reference pixel filter over [r_start:r_stop, c_start:c_stop].
@@ -489,6 +535,9 @@ def refpixelfilternodata(
         r0 = r1
     if c0 > c1:
         c0 = c1
+    eff_min_obs = max(0.0, float(min_obs_percent))
+    eff_sparse_min = max(0.0, float(sparse_min_valpercent))
+    eff_min_samples = max(0, int(min_ref_samples))
     if window <= 4611:
         kernel = _KERNEL_U16
     elif window <= 65535:
@@ -508,4 +557,7 @@ def refpixelfilternodata(
         c1,
         strip_h,
         col_tile_w,
+        eff_min_obs,
+        eff_sparse_min,
+        eff_min_samples,
     )
